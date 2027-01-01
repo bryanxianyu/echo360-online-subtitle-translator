@@ -237,14 +237,16 @@
           browserReverseOrder: prefs.browserReverseOrder,
         }
       );
-      loadedCacheKey = cacheKey;
-      await ns.storage.setCacheStore({
-        cacheKey,
-        sourceKey,
-        configSig,
-        translatedVtt: result.translated_vtt,
-        createdAt: Date.now(),
-      });
+      if (!result.incomplete) {
+        loadedCacheKey = cacheKey;
+        await ns.storage.setCacheStore({
+          cacheKey,
+          sourceKey,
+          configSig,
+          translatedVtt: result.translated_vtt,
+          createdAt: Date.now(),
+        });
+      }
 
       if (mounted) {
         ns.ui.updateActionButtons("翻译字幕已加载");

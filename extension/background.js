@@ -81,8 +81,7 @@ function pruneDirectCache(cache) {
 }
 
 async function setDirectCacheEntry(cacheKey, translatedVtt) {
-  if (!translatedVtt) return;
-  if (translatedVtt.length > DIRECT_CACHE_MAX_CHARS) return;
+  if (!translatedVtt || translatedVtt.length > DIRECT_CACHE_MAX_CHARS) return false;
   const cache = await getDirectCache();
   cache[cacheKey] = {
     translated_vtt: translatedVtt,
@@ -99,8 +98,10 @@ async function setDirectCacheEntry(cacheKey, translatedVtt) {
       });
     } catch (err) {
       console.warn("[echo360-translator] direct cache skipped:", err?.message || String(err));
+      return false;
     }
   }
+  return true;
 }
 
 /**
@@ -123,8 +124,58 @@ async function resolveApiKey(provider) {
   }
 }
 
-function createDirectJob(payload) {
+const activeTranslations = new Map();
+const PROGRESS_PREFIX = "echo360DirectProgress:v1:";
+
+// Keep incomplete work separate from complete VTT cache hits. A batch index
+// is meaningful only for the same source, settings and batching algorithm.
+async function openProgress(cacheKey, forceRefresh) {
+  const local = extensionApi.storage.local;
+  const prefix = PROGRESS_PREFIX + cacheKey + ":";
+  const batches = {};
+  const keys = new Set();
+  try {
+    const stored = await local.get(null);
+    const lastUsed = new Map();
+    const stale = [];
+    for (const key of Object.keys(stored)) {
+      if (!key.startsWith(PROGRESS_PREFIX)) continue;
+      if (key.startsWith(prefix)) {
+        if (forceRefresh) stale.push(key);
+        else {
+          keys.add(key);
+          batches[key.slice(prefix.length)] = stored[key]?.texts;
+        }
+      } else {
+        const group = key.slice(0, key.lastIndexOf(":"));
+        lastUsed.set(group, Math.max(lastUsed.get(group) || 0, stored[key]?.updatedAt || 0));
+      }
+    }
+    const expired = new Set([...lastUsed.keys()]
+      .sort((a, b) => lastUsed.get(b) - lastUsed.get(a))
+      .slice(DIRECT_CACHE_MAX_ENTRIES - 1));
+    if (expired.size) {
+      for (const key of Object.keys(stored)) {
+        if (key.startsWith(PROGRESS_PREFIX) && expired.has(key.slice(0, key.lastIndexOf(":")))) stale.push(key);
+      }
+    }
+    if (stale.length) await local.remove(stale);
+  } catch (err) {
+    console.warn("[echo360-translator] progress read failed:", err.message);
+  }
+  return { prefix, batches, keys };
+}
+
+async function createDirectJob(payload) {
+  const cacheKey = await buildDirectCacheKey(payload);
   const jobId = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  const active = activeTranslations.get(cacheKey);
+  if (active && !payload.force_refresh) {
+    // Each page owns a handle so cancelling one tab leaves other viewers running.
+    directJobs.set(jobId, active);
+    return jobId;
+  }
+  if (active) cancelDirectJob(active);
   const job = {
     status: "running",
     progress: { current: 0, total: 0 },
@@ -140,11 +191,19 @@ function createDirectJob(payload) {
     enumerable: false,
   });
   directJobs.set(jobId, job);
+  activeTranslations.set(cacheKey, job);
 
   (async () => {
     try {
-      const cacheKey = await buildDirectCacheKey(payload);
-      if (!payload.force_refresh) {
+      const progress = await openProgress(cacheKey, payload.force_refresh);
+      if (job.cancelled) return;
+      if (payload.force_refresh) {
+        const cache = await getDirectCache();
+        if (cache[cacheKey]) {
+          delete cache[cacheKey];
+          await setDirectCache(cache);
+        }
+      } else if (!Object.keys(progress.batches).length) {
         const cached = await getDirectCacheEntry(cacheKey);
         if (cached) {
           if (job.cancelled) return;
@@ -154,7 +213,30 @@ function createDirectJob(payload) {
           return;
         }
       }
+      if (job.cancelled) return;
       const result = await Echo360DirectTranslator.translateVtt(payload, {
+        savedBatches: progress.batches,
+        onInvalidTranslation: async () => {
+          if (activeTranslations.get(cacheKey) !== job) return;
+          try {
+            await extensionApi.storage.local.remove([...progress.keys]);
+          } catch (err) {
+            console.warn("[echo360-translator] failed to discard invalid translation:", err.message);
+          }
+        },
+        onBatchComplete: async (index, texts) => {
+          if (job.cancelled || activeTranslations.get(cacheKey) !== job) return;
+          // Separate keys avoid rewriting the entire lecture on every response.
+          const key = progress.prefix + index;
+          progress.keys.add(key);
+          try {
+            await extensionApi.storage.local.set({
+              [key]: { texts, updatedAt: Date.now() },
+            });
+          } catch (err) {
+            console.warn("[echo360-translator] progress write failed:", err.message);
+          }
+        },
         isCancelled: () => job.cancelled,
         abortSignal: job.abortController.signal,
         onProgress: (current, total, line = "") => {
@@ -172,29 +254,46 @@ function createDirectJob(payload) {
           job.updatedAt = Date.now();
         },
       });
+      if (job.cancelled) return;
+      if (!result.incomplete) {
+        try {
+          const saved = await setDirectCacheEntry(cacheKey, result.translated_vtt);
+          if (saved && activeTranslations.get(cacheKey) === job) {
+            await extensionApi.storage.local.remove([...progress.keys]);
+          }
+        } catch (err) {
+          console.warn("[echo360-translator] direct cache write failed:", err?.message || String(err));
+        }
+      }
+      if (job.cancelled) return;
       job.status = "completed";
       job.result = { ...result, cache_hit: false };
       job.updatedAt = Date.now();
-      try {
-        await setDirectCacheEntry(cacheKey, result.translated_vtt);
-      } catch (err) {
-        console.warn("[echo360-translator] direct cache write failed:", err?.message || String(err));
-      }
     } catch (err) {
       if (job.cancelled) return;
       job.status = "failed";
       job.error = err?.message || String(err);
       job.updatedAt = Date.now();
+    } finally {
+      if (activeTranslations.get(cacheKey) === job) activeTranslations.delete(cacheKey);
     }
   })();
 
   return jobId;
 }
 
+function cancelDirectJob(job) {
+  job.cancelled = true;
+  job.status = "cancelled";
+  job.error = "translation cancelled";
+  job.updatedAt = Date.now();
+  job.abortController.abort();
+}
+
 function pruneDirectJobs() {
   const now = Date.now();
   for (const [jobId, job] of directJobs.entries()) {
-    if (now - (job.updatedAt || job.createdAt) > DIRECT_JOB_TTL_MS) directJobs.delete(jobId);
+    if (job.status !== "running" && now - (job.updatedAt || job.createdAt) > DIRECT_JOB_TTL_MS) directJobs.delete(jobId);
   }
   const overflow = directJobs.size - DIRECT_JOB_MAX_COUNT;
   if (overflow > 0) {
@@ -253,7 +352,7 @@ extensionApi.runtime.addOnMessageListener(async (message, sender) => {
     pruneDirectJobs();
     const rawPayload = message.payload || {};
     const api_key = await resolveApiKey(rawPayload.provider || "");
-    const jobId = createDirectJob({ ...rawPayload, api_key });
+    const jobId = await createDirectJob({ ...rawPayload, api_key });
     return { ok: true, data: { job_id: jobId } };
   }
 
@@ -271,11 +370,9 @@ extensionApi.runtime.addOnMessageListener(async (message, sender) => {
     if (job.status === "completed" || job.status === "failed" || job.status === "cancelled") {
       return { ok: true, data: job };
     }
-    job.cancelled = true;
-    job.status = "cancelled";
-    job.error = "translation cancelled";
-    job.updatedAt = Date.now();
-    job.abortController.abort();
+    directJobs.delete(message.jobId);
+    if (![...directJobs.values()].includes(job)) cancelDirectJob(job);
+    else return { ok: true, data: { status: "cancelled" } };
     return { ok: true, data: job };
   }
 

@@ -539,7 +539,7 @@ globalThis.Echo360DirectTranslator = (() => {
     return translated;
   }
 
-  async function translateBatchRecursive(texts, cfg, retries, warnings, label) {
+  async function translateBatchRecursive(texts, cfg, retries, warnings, label, fallback) {
     try {
       return await withRetries(() => translateBatchChecked(texts, cfg, { jsonFallback: true }), retries, cfg.isCancelled);
     } catch (err) {
@@ -548,13 +548,14 @@ globalThis.Echo360DirectTranslator = (() => {
       if (isNonRecoverableError(message)) throw err;
       if (supportsRecursiveFallback(cfg.provider) && texts.length > 1) {
         const mid = Math.floor(texts.length / 2);
-        const left = await translateBatchRecursive(texts.slice(0, mid), cfg, retries, warnings, `${label} left`);
-        const right = await translateBatchRecursive(texts.slice(mid), cfg, retries, warnings, `${label} right`);
+        const left = await translateBatchRecursive(texts.slice(0, mid), cfg, retries, warnings, `${label} left`, fallback);
+        const right = await translateBatchRecursive(texts.slice(mid), cfg, retries, warnings, `${label} right`, fallback);
         warnings.push(`${label} split fallback: ${message}`);
         return [...left, ...right];
       }
       if (supportsRecursiveFallback(cfg.provider) && texts.length === 1) {
         warnings.push(`${label} single item failed, kept original: ${message}`);
+        fallback.keptOriginal = true;
         return [texts[0]];
       }
       throw err;
@@ -584,7 +585,7 @@ globalThis.Echo360DirectTranslator = (() => {
     const partialEmitIntervalMs = Math.max(0, Number(handlers.partialEmitIntervalMs) || 400);
     let lastPartialEmitAt = 0;
 
-    function emitPartialVtt(force = false) {
+    function emitPartialVtt(force = false, done = false) {
       if (!onPartialVtt) return;
       const now = Date.now();
       if (!force && partialEmitIntervalMs > 0 && now - lastPartialEmitAt < partialEmitIntervalMs) return;
@@ -592,7 +593,7 @@ globalThis.Echo360DirectTranslator = (() => {
       onPartialVtt(translatedLines.join("\n"), {
         completed,
         total: items.length,
-        done: !!force,
+        done,
       });
     }
 
@@ -648,7 +649,32 @@ globalThis.Echo360DirectTranslator = (() => {
       emitPartialVtt(false);
     }
 
+    // Parallel workers may finish in any order. Restore by batch index before
+    // scheduling requests so a gap never hides a later completed batch.
+    const pending = [];
+    for (let i = 0; i < batches.length; i++) {
+      const saved = handlers.savedBatches?.[i];
+      if (Array.isArray(saved) && saved.length === batches[i].length &&
+          saved.every(text => typeof text === "string" && text.trim())) {
+        applyBatchResult(batches[i], saved);
+      } else {
+        pending.push(i);
+      }
+    }
+    if (completed) emitPartialVtt(true);
+
+    let incomplete = false;
+    async function finishBatch(batchNo, translated, fallback) {
+      const batch = batches[batchNo];
+      applyBatchResult(batch, translated);
+      if (fallback.keptOriginal) incomplete = true;
+      else if (!cfg.isCancelled()) {
+        await handlers.onBatchComplete?.(batchNo, translated);
+      }
+    }
+
     function keepOriginalBatch(batch) {
+      incomplete = true;
       batch.forEach((item) => {
         translatedLines[item.index] = item.text;
       });
@@ -658,11 +684,12 @@ globalThis.Echo360DirectTranslator = (() => {
     }
 
     async function worker() {
-      while (nextBatch < batches.length) {
+      while (nextBatch < pending.length) {
         if (cfg.isCancelled()) throw new Error("translation cancelled");
-        const batchNo = nextBatch;
+        const batchNo = pending[nextBatch];
         nextBatch += 1;
         const batch = batches[batchNo];
+        const fallback = { keptOriginal: false };
         const texts = batch.map((item) => item.text);
         try {
           if (fallbackMode === "immediate") {
@@ -671,16 +698,17 @@ globalThis.Echo360DirectTranslator = (() => {
               cfg,
               retries,
               warnings,
-              `batch ${batchNo + 1}/${batches.length}`
+              `batch ${batchNo + 1}/${batches.length}`,
+              fallback
             );
-            applyBatchResult(batch, translated);
+            await finishBatch(batchNo, translated, fallback);
           } else {
             const translated = await withRetries(
               () => translateBatchChecked(texts, cfg, { jsonFallback: fallbackMode !== "deferred-fastpath" }),
               retries,
               cfg.isCancelled
             );
-            applyBatchResult(batch, translated);
+            await finishBatch(batchNo, translated, fallback);
           }
         } catch (err) {
           const message = err?.message || String(err);
@@ -708,6 +736,7 @@ globalThis.Echo360DirectTranslator = (() => {
           const item = deferredFailures[nextRepair];
           nextRepair += 1;
           try {
+            const fallback = { keptOriginal: false };
             let translated;
             if (fallbackMode === "deferred-fastpath") {
               translated = await withRetries(
@@ -721,10 +750,11 @@ globalThis.Echo360DirectTranslator = (() => {
                 cfg,
                 retries,
                 warnings,
-                `repair batch ${item.batchNo + 1}/${batches.length}`
+                `repair batch ${item.batchNo + 1}/${batches.length}`,
+                fallback
               );
             }
-            applyBatchResult(item.batch, translated);
+            await finishBatch(item.batchNo, translated, fallback);
           } catch (err) {
             const message = err?.message || String(err);
             if (cfg.isCancelled() || isCancellationError(message)) throw new Error("translation cancelled");
@@ -740,11 +770,12 @@ globalThis.Echo360DirectTranslator = (() => {
     const translatedVtt = translatedLines.join("\n");
     const target = String(payload.target || "").toUpperCase();
     if ((target === "ZH" || target === "ZH-HK" || target === "YUE") && !CJK_RE.test(translatedVtt)) {
+      await handlers.onInvalidTranslation?.();
       const firstWarning = warnings[0] ? `; first warning: ${warnings[0]}` : "";
       throw new Error(`Provider did not return Chinese subtitles${firstWarning}`);
     }
-    emitPartialVtt(true);
-    return { translated_vtt: translatedVtt, warnings, cache_hit: false };
+    emitPartialVtt(true, true);
+    return { translated_vtt: translatedVtt, warnings, cache_hit: false, incomplete };
   }
 
   async function probeTranslation(payload) {

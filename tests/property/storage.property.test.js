@@ -259,6 +259,12 @@ describe("getPrefs / savePrefs properties", () => {
 // ─── getContextKey ───────────────────────────────────────────────────────────
 
 describe("getContextKey properties", () => {
+  let storage;
+
+  beforeEach(() => {
+    ({ storage } = setupStorage());
+  });
+
   it("P9 – result always contains '::'", () => {
     const arbHostname = fc.constantFrom(
       "echo360.org", "echo360.net.au", "canvas.sydney.edu.au", "localhost", "example.com",
@@ -273,7 +279,6 @@ describe("getContextKey properties", () => {
           configurable: true,
           writable: true,
         });
-        const { storage } = setupStorage();
         const key = storage.getContextKey();
         return key.includes("::");
       }),
@@ -293,7 +298,6 @@ describe("getContextKey properties", () => {
           configurable: true,
           writable: true,
         });
-        const { storage } = setupStorage();
         const key = storage.getContextKey();
         return key === `echo360.org::${id}`;
       }),

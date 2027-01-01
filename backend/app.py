@@ -1,7 +1,9 @@
 from functools import lru_cache
 import os
 import sys
+import shutil
 import subprocess
+import weakref
 import tempfile
 import hashlib
 import json
@@ -23,8 +25,10 @@ DEFAULT_TRANSLATOR_SCRIPT = Path(__file__).resolve().parent.parent / "translator
 TRANSLATOR_SCRIPT = Path(os.getenv("TRANSLATOR_SCRIPT", str(DEFAULT_TRANSLATOR_SCRIPT)))
 JOB_TTL_SECONDS = 60 * 60
 JOB_MAX_COUNT = 100
-CACHE_KEY_VERSION = "v3"
+CACHE_KEY_VERSION = "v4"
 KEYLESS_PROVIDERS = {"google-web"}
+
+
 class TranslateRequest(BaseModel):
     vtt_text: str = Field(..., min_length=1)
     api_key: str = ""
@@ -45,9 +49,6 @@ class TranslateRequest(BaseModel):
     fallback_mode: str = "immediate"
     repair_concurrency: int = 1
     slow_split_threshold: float = 0.0
-
-
-class TranslateAsyncRequest(TranslateRequest):
     force_refresh: bool = False
 
 
@@ -60,31 +61,42 @@ logger = logging.getLogger("echo360-translator")
 PROGRESS_RE = re.compile(r"\[(\d+)/(\d+)\]\s+Translating")
 _jobs_lock = threading.Lock()
 _jobs: dict[str, dict] = {}
+
+
+def allowed_origins() -> set[str]:
+    origins = {"http://127.0.0.1:8765", "http://localhost:8765"}
+    for entry in os.getenv("ECHO360_ALLOWED_ORIGINS", "").split(","):
+        origin = entry.strip().rstrip("/")
+        if not origin:
+            continue
+        if not re.fullmatch(r"(?:chrome-extension|moz-extension|safari-web-extension|https?)://[a-zA-Z0-9.-]+(?::[0-9]+)?", origin):
+            raise ValueError(f"Invalid ECHO360_ALLOWED_ORIGINS entry: {origin!r}")
+        origins.add(origin)
+    return origins
+
+
+ALLOWED_ORIGINS = allowed_origins()
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=sorted(ALLOWED_ORIGINS),
+    allow_methods=["GET", "POST", "DELETE"],
+    allow_headers=["Content-Type"],
 )
 
 
 @app.middleware("http")
-async def private_network_access_middleware(request, call_next):
-    if request.method == "OPTIONS" and request.headers.get("access-control-request-private-network") == "true":
-        resp = Response(status_code=204)
-        origin = request.headers.get("origin", "*")
-        req_headers = request.headers.get("access-control-request-headers", "*")
-        req_method = request.headers.get("access-control-request-method", "POST")
-        resp.headers["Access-Control-Allow-Origin"] = origin
-        resp.headers["Vary"] = "Origin"
-        resp.headers["Access-Control-Allow-Methods"] = req_method
-        resp.headers["Access-Control-Allow-Headers"] = req_headers
-        resp.headers["Access-Control-Allow-Private-Network"] = "true"
-        return resp
+async def check_browser_origin(request, call_next):
+    origins = request.headers.getlist("origin")
+    if origins and (len(origins) != 1 or origins[0] not in ALLOWED_ORIGINS):
+        return Response(status_code=403, headers={"Vary": "Origin"})
 
     response = await call_next(request)
-    if request.headers.get("origin"):
+    if (
+        request.method == "OPTIONS"
+        and request.headers.get("access-control-request-private-network") == "true"
+        and response.status_code == 200
+        and response.headers.get("access-control-allow-origin") in ALLOWED_ORIGINS
+    ):
         response.headers["Access-Control-Allow-Private-Network"] = "true"
     return response
 
@@ -115,6 +127,7 @@ def get_supported_args() -> set[str]:
     text = (proc.stdout or "") + "\n" + (proc.stderr or "")
     supported = set()
     for flag in (
+        "--progress-dir",
         "--request-timeout",
         "--openai-reasoning-effort",
         "--no-thinking",
@@ -255,10 +268,15 @@ def build_cache_key(vtt_text: str, req: TranslateRequest) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+# Concurrent refreshes of the same lecture must not dispatch the same work.
+_translation_locks = weakref.WeakValueDictionary()
+_translation_guard = threading.Lock()
+INCOMPLETE_WARNING = "Some batches failed. Load subtitles again to retry missing batches."
+
+
 def run_translation(
     vtt_text: str,
     req: TranslateRequest,
-    force_refresh: bool = False,
     progress_callback=None,
     cancel_event: threading.Event | None = None,
 ) -> tuple[str, list[str], bool]:
@@ -282,9 +300,31 @@ def run_translation(
                 ),
             )
     cache_key = build_cache_key(vtt_text, req)
+    with _translation_guard:
+        lock = _translation_locks.setdefault(cache_key, threading.Lock())
+    with lock:
+        if cancel_event and cancel_event.is_set():
+            raise TranslationCancelled()
+        return _translate_cached(
+            cache_key, vtt_text, req, warnings,
+            progress_callback, cancel_event,
+        )
+
+
+def _translate_cached(
+    cache_key: str, vtt_text: str, req: TranslateRequest, warnings: list[str],
+    progress_callback, cancel_event: threading.Event | None,
+) -> tuple[str, list[str], bool]:
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     cache_file = CACHE_DIR / f"{cache_key}.vtt"
-    if cache_file.exists() and not force_refresh:
+    progress_dir = CACHE_DIR / f"{cache_key}.progress"
+    if req.force_refresh:
+        cache_file.unlink(missing_ok=True)
+        if progress_dir.exists():
+            shutil.rmtree(progress_dir)
+    if cache_file.exists():
+        if progress_dir.exists():
+            shutil.rmtree(progress_dir, ignore_errors=True)
         return cache_file.read_text(encoding="utf-8"), warnings, True
 
     supported_args = get_supported_args()
@@ -295,14 +335,24 @@ def run_translation(
         input_path.write_text(vtt_text, encoding="utf-8")
 
         args = build_translator_args(input_path, out_vtt, req, supported_args, warnings)
+        if "--progress-dir" in supported_args:
+            args.extend(["--progress-dir", str(progress_dir)])
         logger.info("translator command: %s", " ".join(redact_args(args)))
+        proc = None
         try:
-            proc_env = {**os.environ, "TRANSLATOR_API_KEY": req.api_key}
+            proc_env = {**os.environ, "TRANSLATOR_API_KEY": req.api_key, "PYTHONIOENCODING": "utf-8"}
+            # Closing this pipe on server exit stops orphaned workers from
+            # issuing new requests while a replacement server resumes the job.
+            if "--progress-dir" in supported_args:
+                proc_env["ECHO360_WATCH_PARENT"] = "1"
             proc = subprocess.Popen(
                 args,
+                stdin=subprocess.PIPE if "--progress-dir" in supported_args else None,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 bufsize=1,
                 env=proc_env,
             )
@@ -336,11 +386,30 @@ def run_translation(
         except Exception as exc:
             logger.exception("translator execution error")
             raise HTTPException(status_code=500, detail=str(exc)[:1000]) from exc
+        finally:
+            if proc is not None:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+                if proc.stdin:
+                    proc.stdin.close()
+                if proc.stdout:
+                    proc.stdout.close()
 
         if not out_vtt.exists():
             raise HTTPException(status_code=500, detail="translator did not output translated VTT")
         translated_vtt = out_vtt.read_text(encoding="utf-8")
-        cache_file.write_text(translated_vtt, encoding="utf-8")
+        if out_vtt.with_suffix(".incomplete").exists():
+            warnings.append(INCOMPLETE_WARNING)
+            return translated_vtt, warnings, False
+
+        # Publish the complete file before removing the last recoverable batches.
+        with tempfile.TemporaryDirectory(dir=CACHE_DIR) as staging:
+            staged = Path(staging) / "complete.vtt"
+            staged.write_text(translated_vtt, encoding="utf-8")
+            os.replace(staged, cache_file)
+        if progress_dir.exists():
+            shutil.rmtree(progress_dir, ignore_errors=True)
         return translated_vtt, warnings, False
 
 
@@ -372,10 +441,19 @@ def health() -> dict:
 @app.post("/translate")
 def translate(req: TranslateRequest) -> dict:
     translated_vtt, warnings, cache_hit = run_translation(req.vtt_text, req)
-    return {"translated_vtt": translated_vtt, "warnings": warnings, "cache_hit": cache_hit}
+    return translation_result(translated_vtt, warnings, cache_hit)
 
 
-def _run_job(job_id: str, req: TranslateAsyncRequest) -> None:
+def translation_result(translated_vtt: str, warnings: list[str], cache_hit: bool) -> dict:
+    return {
+        "translated_vtt": translated_vtt,
+        "warnings": warnings,
+        "cache_hit": cache_hit,
+        "incomplete": INCOMPLETE_WARNING in warnings,
+    }
+
+
+def _run_job(job_id: str, req: TranslateRequest) -> None:
     def on_progress(current: int, total: int, line: str) -> None:
         with _jobs_lock:
             job = _jobs.get(job_id)
@@ -392,7 +470,6 @@ def _run_job(job_id: str, req: TranslateAsyncRequest) -> None:
         translated_vtt, warnings, cache_hit = run_translation(
             req.vtt_text,
             req,
-            force_refresh=req.force_refresh,
             progress_callback=on_progress,
             cancel_event=cancel_event,
         )
@@ -403,11 +480,7 @@ def _run_job(job_id: str, req: TranslateAsyncRequest) -> None:
             if job.get("status") == "cancelled" or (cancel_event and cancel_event.is_set()):
                 return
             job["status"] = "completed"
-            job["result"] = {
-                "translated_vtt": translated_vtt,
-                "warnings": warnings,
-                "cache_hit": cache_hit,
-            }
+            job["result"] = translation_result(translated_vtt, warnings, cache_hit)
             job["updated_at"] = int(time.time())
     except TranslationCancelled:
         with _jobs_lock:
@@ -433,7 +506,7 @@ def _run_job(job_id: str, req: TranslateAsyncRequest) -> None:
 
 
 @app.post("/translate-async")
-def translate_async(req: TranslateAsyncRequest) -> dict:
+def translate_async(req: TranslateRequest) -> dict:
     job_id = uuid.uuid4().hex
     with _jobs_lock:
         cleanup_jobs_locked()

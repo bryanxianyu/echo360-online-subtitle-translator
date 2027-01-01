@@ -131,18 +131,30 @@
   }
 
   async function translateWithBackend(backendUrl, payload, options = {}) {
+    let create;
     try {
-      const create = await ns.backendClient.proxyRequest(backendUrl, "/translate-async", "POST", payload);
-      return await ns.backendClient.waitJob(backendUrl, create.job_id, {
-        isActive: options.isActive || (() => true),
-        onProgress: options.onProgress || (() => {}),
-        onCancel: () => ns.backendClient.proxyRequest(backendUrl, `/translate-async/${create.job_id}`, "DELETE").catch(() => {}),
-      });
-    } catch (asyncErr) {
-      const msg = String(asyncErr?.message || asyncErr || "");
-      if (!msg.includes("HTTP 404")) throw asyncErr;
+      create = await ns.backendClient.proxyRequest(backendUrl, "/translate-async", "POST", payload);
+    } catch (err) {
+      if (!String(err.message).includes("HTTP 404")) throw err;
       if (options.onSyncFallback) options.onSyncFallback();
-      return await ns.backendClient.proxyTranslateSync(backendUrl, payload);
+      return ns.backendClient.proxyTranslateSync(backendUrl, payload);
+    }
+
+    const wait = (jobId) => ns.backendClient.waitJob(backendUrl, jobId, {
+      isActive: options.isActive || (() => true),
+      onProgress: options.onProgress || (() => {}),
+      onCancel: () => ns.backendClient.proxyRequest(backendUrl, `/translate-async/${jobId}`, "DELETE").catch(() => {}),
+    });
+    try {
+      return await wait(create.job_id);
+    } catch (err) {
+      // A restart loses the job ID. Reuse checkpoints even if the initial click
+      // requested a fresh translation: that reset has already been dispatched.
+      if (!/HTTP 404.*job not found/i.test(err.message) || options.isActive?.() === false) throw err;
+      const resumed = await ns.backendClient.proxyRequest(backendUrl, "/translate-async", "POST", {
+        ...payload, force_refresh: false,
+      });
+      return wait(resumed.job_id);
     }
   }
 

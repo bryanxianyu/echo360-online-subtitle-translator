@@ -262,14 +262,16 @@
       .provider-verify-button:hover { filter: brightness(0.82); }
       .provider-verify-button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 
-      .provider-actions button {
-        flex: 0 0 auto;
-      }
-
       .provider-actions {
         display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-top: 8px;
         gap: 8px;
       }
+
+      .provider-actions button { flex: none; white-space: nowrap; }
+      .provider-actions > * { margin: 0; }
 
       .provider-checkbox {
         display: flex;
@@ -299,9 +301,6 @@
       .model-picker-panel #modelSearch { margin-top: 0; }
       #modelOptions { height: 168px; }
       .custom-model-toggle { margin-top: 10px; }
-      .model-picker-more { margin-top: 8px; border: 0; border-radius: 0; background: transparent; box-shadow: none; }
-      .model-picker-more summary { padding: 6px 2px; color: var(--muted); font-size: 13px; }
-      .model-picker-more .provider-checkbox { margin: 8px 0; }
       .advanced-reset-row {
         display: flex;
         align-items: center;
@@ -388,13 +387,10 @@
               <div id="modelPickerPanel" class="model-picker-panel" hidden>
                 <input id="modelSearch" type="search" placeholder="搜索模型名称或 ID" autocomplete="off" aria-label="搜索模型名称或 ID" />
                 <select id="modelOptions" size="7" aria-label="模型候选列表"></select>
-                <details class="model-picker-more">
-                  <summary>模型目录选项</summary>
+                <div class="provider-actions">
                   <label class="provider-checkbox"><input id="showIncompatible" type="checkbox" /> 显示明确不兼容的模型</label>
-                  <div class="provider-actions">
-                    <button id="refreshModels" type="button" class="secondary">刷新模型</button>
-                  </div>
-                </details>
+                  <button id="refreshModels" type="button" class="secondary">刷新模型</button>
+                </div>
               </div>
             </div>
             <input id="customModel" type="text" placeholder="输入模型 ID" autocomplete="off" hidden />

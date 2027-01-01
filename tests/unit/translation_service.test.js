@@ -282,6 +282,30 @@ describe("translateWithConfig (store build)", () => {
   });
 });
 
+describe("backend restart", () => {
+  it("resumes a lost job once without clearing the new checkpoints", async () => {
+    backendClientMock.proxyRequest.mockResolvedValueOnce({ job_id: "old" }).mockResolvedValueOnce({ job_id: "new" });
+    backendClientMock.waitJob.mockRejectedValueOnce(new Error('HTTP 404 {"detail":"job not found"}'))
+      .mockResolvedValueOnce({ translated_vtt: "done" });
+    const payload = { vtt_text: "WEBVTT", force_refresh: true };
+    const result = await svc.translateWithBackend("local", payload);
+    expect(result.translated_vtt).toBe("done");
+    expect(backendClientMock.proxyRequest).toHaveBeenNthCalledWith(
+      2, "local", "/translate-async", "POST", { ...payload, force_refresh: false }
+    );
+    expect(backendClientMock.waitJob).toHaveBeenLastCalledWith("local", "new", expect.any(Object));
+    expect(backendClientMock.proxyTranslateSync).not.toHaveBeenCalled();
+  });
+
+  it("does not dispatch another translation on a provider 404", async () => {
+    backendClientMock.proxyRequest.mockResolvedValueOnce({ job_id: "one" });
+    backendClientMock.waitJob.mockRejectedValueOnce(new Error("HTTP 404 model unavailable"));
+    await expect(svc.translateWithBackend("local", {})).rejects.toThrow("model unavailable");
+    expect(backendClientMock.proxyRequest).toHaveBeenCalledTimes(1);
+    expect(backendClientMock.proxyTranslateSync).not.toHaveBeenCalled();
+  });
+});
+
 describe("buildCacheKey", () => {
   it("combines sourceId and config signature into cacheKey", async () => {
     const key = await svc.buildCacheKey(

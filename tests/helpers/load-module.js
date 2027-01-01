@@ -25,6 +25,7 @@ export const PROJECT_ROOT = resolve(__dirname, "../..");
 export const EXT_DIR = resolve(PROJECT_ROOT, "extension");
 
 let instrumenter;
+const instrumentedModules = new Map();
 
 function getInstrumenter() {
   if (!instrumenter) {
@@ -56,7 +57,16 @@ export function evalModule(filename) {
   let code = readFileSync(filepath, "utf-8");
   if (shouldInstrumentForCoverage()) {
     const coveragePath = relative(PROJECT_ROOT, filepath);
-    code = getInstrumenter().instrumentSync(code, coveragePath);
+    // Reuse instrumentation, but execute a fresh IIFE for each test input.
+    // Check the source too so edits during watch mode invalidate the cache.
+    const cached = instrumentedModules.get(coveragePath);
+    if (cached?.source !== code) {
+      instrumentedModules.set(coveragePath, {
+        source: code,
+        compiled: getInstrumenter().instrumentSync(code, coveragePath),
+      });
+    }
+    code = instrumentedModules.get(coveragePath).compiled;
   }
   // eslint-disable-next-line no-new-func
   new Function(code)();

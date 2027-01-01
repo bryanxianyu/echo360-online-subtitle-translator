@@ -14,6 +14,8 @@ Supports providers:
 import argparse
 import concurrent.futures
 import json
+import os
+import threading
 import re
 import sys
 import time
@@ -828,6 +830,34 @@ def gemini_translate_batch(
         return [parsed[i].strip() for i in range(len(texts))]
 
 
+class BatchProgress:
+    """Store only complete batches under the backend's source/configuration hash."""
+
+    def __init__(self, directory: Path):
+        self.directory = directory
+        directory.mkdir(parents=True, exist_ok=True)
+
+    def read(self, start: int, ids: list[int]) -> list[str] | None:
+        try:
+            saved = json.loads((self.directory / f"{start}.json").read_text(encoding="utf-8"))
+        except (ValueError, OSError):
+            return None
+        if not isinstance(saved, dict) or saved.get("ids") != ids:
+            return None
+        texts = saved.get("texts")
+        if not isinstance(texts, list) or len(texts) != len(ids):
+            return None
+        if not all(isinstance(text, str) and text.strip() for text in texts):
+            return None
+        return texts
+
+    def save(self, start: int, ids: list[int], texts: list[str]) -> None:
+        # Only one worker owns each start index. A truncated .tmp is ignored on restart.
+        tmp = self.directory / f"{start}.tmp"
+        tmp.write_text(json.dumps({"ids": ids, "texts": texts}, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, self.directory / f"{start}.json")
+
+
 def translate_lines_native(
     lines: List[str],
     api_key: str,
@@ -855,6 +885,7 @@ def translate_lines_native(
     no_thinking: bool | None = True,
     openai_reasoning_effort: str = "",
     deepl_formality: str = "",
+    progress_store: BatchProgress | None = None,
 ) -> List[str]:
     provider_name = (provider or "deepl").strip().lower()
     if provider_name not in {"deepl", "openai", "deepseek", "gemini", "google-web"}:
@@ -1024,7 +1055,7 @@ def translate_lines_native(
                 return [batch_texts[0]], True, str(e)
             raise
 
-    def translate_batch(
+    def request_batch(
         bstart: int, bend: int, batch_ids: list[int]
     ) -> tuple[int, int, list[int], list[str], bool, str | None, bool]:
         batch_texts = [source_texts[i] for i in batch_ids]
@@ -1058,6 +1089,14 @@ def translate_lines_native(
             )
             return bstart, bend, batch_ids, batch_texts, True, str(e), False
 
+    def translate_batch(bstart: int, bend: int, batch_ids: list[int]):
+        result = request_batch(bstart, bend, batch_ids)
+        _, _, _, translated, had_fallback, _, deferred = result
+        # Commit before the worker takes another request, even during rate-limited submission.
+        if progress_store and not had_fallback and not deferred:
+            progress_store.save(bstart, batch_ids, translated)
+        return result
+
     def apply_batch_result(
         bstart: int,
         bend: int,
@@ -1089,7 +1128,22 @@ def translate_lines_native(
     completed = 0
     deferred_failures: list[tuple[int, int, list[int], str]] = []
 
-    if workers == 1:
+    if progress_store:
+        pending = []
+        for start, end, ids in batches:
+            saved = progress_store.read(start, ids)
+            if saved is None:
+                pending.append((start, end, ids))
+            else:
+                completed += apply_batch_result(start, end, ids, saved, False, None, False)
+        batches = pending
+        if completed:
+            if progress_callback:
+                progress_callback(completed, total)
+            if log_progress:
+                print(f"[{completed}/{total}] Translating... (resumed)", flush=True)
+
+    if workers == 1 and fallback_mode == "immediate":
         for bstart, bend, batch_ids in batches:
             if stop_check and not stop_check():
                 break
@@ -1148,7 +1202,12 @@ def translate_lines_native(
             bstart, bend, batch_ids, err_text = item
             dbg(f"repair start {bstart+1}-{bend} size={len(batch_ids)}")
             batch_texts = [source_texts[i] for i in batch_ids]
-            translated, had_fallback, warn_text = translate_batch_recursive(batch_texts)
+            try:
+                translated, had_fallback, warn_text = translate_batch_recursive(batch_texts)
+            except Exception as exc:
+                return bstart, bend, batch_ids, batch_texts, True, str(exc)
+            if progress_store and not had_fallback:
+                progress_store.save(bstart, batch_ids, translated)
             dbg(f"repair done {bstart+1}-{bend} size={len(batch_ids)}")
             return bstart, bend, batch_ids, translated, had_fallback, (warn_text or err_text)
 
@@ -1176,7 +1235,7 @@ def translate_lines_native(
             f"concurrency={repair_concurrency}",
             flush=True,
         )
-        def run_fastpath_repair(item: tuple[int, int, list[int], str]) -> tuple[int, int, list[int], list[str], bool, str]:
+        def run_fastpath_repair(item: tuple[int, int, list[int], str]) -> tuple[int, int, list[int], list[str], bool, str | None]:
             bstart, bend, batch_ids, err_text = item
             dbg(f"repair start {bstart+1}-{bend} size={len(batch_ids)}")
             batch_texts = [source_texts[i] for i in batch_ids]
@@ -1187,7 +1246,6 @@ def translate_lines_native(
                     f"repair done {bstart+1}-{bend} size={len(batch_ids)} "
                     f"elapsed={time.perf_counter()-t0:.3f}s strict_json=True"
                 )
-                return bstart, bend, batch_ids, translated, True, err_text
             except Exception as repair_err:
                 dbg(
                     f"repair fail {bstart+1}-{bend} size={len(batch_ids)} "
@@ -1201,6 +1259,10 @@ def translate_lines_native(
                     True,
                     str(repair_err),
                 )
+
+            if progress_store:
+                progress_store.save(bstart, batch_ids, translated)
+            return bstart, bend, batch_ids, translated, False, None
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=repair_concurrency) as repair_executor:
             repair_futures = [repair_executor.submit(run_fastpath_repair, item) for item in deferred_failures]
@@ -1223,9 +1285,16 @@ def translate_lines_native(
     return out_lines
 
 
+def watch_backend():
+    # The backend keeps the write end open for the lifetime of the subprocess.
+    if not os.read(0, 1):
+        os._exit(1)
+
+
 def main():
     ap = argparse.ArgumentParser(description="Translate VTT using DeepL/OpenAI/DeepSeek/Gemini or experimental web providers.")
     ap.add_argument("input", help="Path to input .vtt")
+    ap.add_argument("--progress-dir", type=Path, help="Checkpoint directory for this translation")
     ap.add_argument("--out", required=True, help="Path to output .vtt")
     ap.add_argument("--key", default="", help="API key for selected provider; optional for experimental web providers")
     ap.add_argument(
@@ -1286,6 +1355,8 @@ def main():
         help="Concurrency for deferred repair phase; 1 means serial repair",
     )
     args = ap.parse_args()
+    if args.progress_dir and os.environ.get("ECHO360_WATCH_PARENT") == "1":
+        threading.Thread(target=watch_backend, daemon=True).start()
 
     in_path = Path(args.input).expanduser().resolve()
     out_path = Path(args.out).expanduser().resolve()
@@ -1348,6 +1419,7 @@ def main():
     out_lines = translate_lines_native(
         lines,
         api_key=args.key,
+        progress_store=BatchProgress(args.progress_dir) if args.progress_dir else None,
         provider=args.provider,
         endpoint=resolved_endpoint,
         target_lang=args.target,
@@ -1374,6 +1446,8 @@ def main():
     print(f"Writing: {out_path}")
     out_path.write_text("\n".join(out_lines), encoding="utf-8")
     if failed_batches > 0:
+        if args.progress_dir:
+            out_path.with_suffix(".incomplete").touch()
         print(
             f"Done with warnings: {failed_batches} batch(es) failed and kept original text.",
             file=sys.stderr,

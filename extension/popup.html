@@ -26,16 +26,16 @@
       .hint,.provider-status { margin-top:6px; color:var(--muted); font-size:12px; line-height:1.45; overflow-wrap:anywhere; }
       .provider-status { min-height:18px; }
       .provider-status.error,#status[data-state=error] { color:var(--danger); }
-      .provider-actions { display:flex; gap:8px; align-items:center; }
+      .provider-actions { display:flex; gap:8px; align-items:center; justify-content:space-between; margin-top:8px; }
+      .provider-actions > * { margin:0; }
+      .provider-actions button { flex:none; white-space:nowrap; }
+      .provider-actions label { display:flex; align-items:center; }
       .provider-checkbox { font-weight:500; }
       .model-picker-control { margin-top:6px; }
       .model-picker-toggle { display:flex; width:100%; align-items:center; justify-content:space-between; margin:0; text-align:left; border:1px solid var(--line); background:var(--field); color:var(--ink); }
       .model-picker-panel { margin-top:6px; padding:8px; border:1px solid var(--line); border-radius:8px; background:var(--field); }
       .model-picker-panel #modelSearch { margin-top:0; }
       #modelOptions { height:126px; }
-      .model-picker-more { margin-top:8px; }
-      .model-picker-more summary { cursor:pointer; color:var(--muted); font-size:12px; }
-      .model-picker-more label { margin:8px 0 0; }
       .custom-model-toggle { display:flex; align-items:center; font-weight:500; }
       .custom-model-toggle input[type=checkbox] { width:auto; margin:0 6px 0 0; }
       #status { min-height:18px; margin-top:10px; color:var(--accent); font-size:12px; line-height:1.4; }
@@ -81,11 +81,10 @@
           <div id="modelPickerPanel" class="model-picker-panel" hidden>
             <input id="modelSearch" type="search" placeholder="搜索模型名称或 ID" autocomplete="off" aria-label="搜索模型名称或 ID" />
             <select id="modelOptions" size="5" aria-label="模型候选列表"></select>
-            <details class="model-picker-more">
-              <summary>模型目录选项</summary>
+            <div class="provider-actions">
               <label class="provider-checkbox"><input id="showIncompatible" type="checkbox" />显示明确不兼容的模型</label>
-              <div class="provider-actions"><button id="refreshModels" class="secondary" type="button">刷新模型</button></div>
-            </details>
+              <button id="refreshModels" class="secondary" type="button">刷新模型</button>
+            </div>
           </div>
         </div>
         <input id="customModel" type="text" placeholder="输入模型 ID" autocomplete="off" hidden />
